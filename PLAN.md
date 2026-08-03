@@ -1,5 +1,7 @@
 # pi-smart-compaction implementation plan
 
+> This is the historical design record for the original MVP. For current installation, configuration, and user-facing behavior, see the [README](README.md). [`package.json`](package.json) owns release metadata and scripts; the repository tree owns the current file inventory.
+
 ## 1. Project goal
 
 `pi-smart-compaction` will be a pure external Pi extension targeting Pi 0.83.x.

@@ -4,7 +4,9 @@ Smart compaction for Pi 0.83+: keep long tool-call loops running, use native Ope
 
 ## Mid-turn compaction in action
 
-Smart compaction runs between model requests without ending the agent turn. Both screenshots are from real interactive Pi sessions: Tool call 1 completes, compaction runs, and Tool call 2 starts immediately afterward.
+Smart compaction runs between model requests without ending the agent turn. Each successful mid-turn compaction leaves a durable Pi-native card in the session history, labeled as remote or local. Press `Ctrl+O` to expand it: local cards show the saved summary, while remote cards show the local fallback summary and remote model metadata without exposing the opaque remote artifact. Pi's existing end-of-run compaction notification is unchanged.
+
+Both screenshots are from real interactive Pi sessions: Tool call 1 completes, compaction runs, and Tool call 2 starts immediately afterward.
 
 ### Remote compaction
 
