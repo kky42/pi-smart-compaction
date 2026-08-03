@@ -32,8 +32,8 @@ To choose a dedicated local compaction model or reasoning effort, create `~/.pi/
 
 ```json
 {
-  "model": "google/gemini-3.5-flash",
-  "reasoningEffort": "low"
+  "model": "deepseek/deepseek-v4-flash",
+  "reasoningEffort": "high"
 }
 ```
 
