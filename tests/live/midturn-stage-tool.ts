@@ -1,10 +1,16 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 
 const configuredStageCount = Number(process.env.PI_SMART_COMPACTION_MIDTURN_STAGES ?? 6);
 const STAGE_COUNT = Number.isInteger(configuredStageCount) && configuredStageCount >= 2 && configuredStageCount <= 12
   ? configuredStageCount
   : 6;
+const configuredLaterStageDelayMs = Number(process.env.PI_SMART_COMPACTION_LATER_STAGE_DELAY_MS ?? 0);
+const LATER_STAGE_DELAY_MS = Number.isFinite(configuredLaterStageDelayMs) && configuredLaterStageDelayMs > 0
+  ? Math.min(configuredLaterStageDelayMs, 600_000)
+  : 0;
 
 const StageParams = Type.Object({
   stage: Type.Integer({ minimum: 1, maximum: STAGE_COUNT }),
@@ -50,7 +56,7 @@ export default function midturnStageTool(pi: ExtensionAPI) {
     parameters: StageParams,
     executionMode: "sequential",
 
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       calls.push(params.stage);
       const callIndex = calls.length;
       if (params.stage !== callIndex || params.stage > STAGE_COUNT) {
@@ -62,10 +68,34 @@ export default function midturnStageTool(pi: ExtensionAPI) {
           details: { stage: params.stage, callIndex, calls: [...calls] },
         };
       }
+      if (params.stage > 1 && LATER_STAGE_DELAY_MS > 0) {
+        await delay(LATER_STAGE_DELAY_MS, undefined, { signal });
+      }
       return {
         content: [{ type: "text", text: stagePayload(params.stage) }],
         details: { stage: params.stage, callIndex, calls: [...calls] },
       };
+    },
+
+    renderCall(params, theme) {
+      const title = theme.fg("toolTitle", theme.bold(`Tool call ${params.stage}`));
+      return new Text(`${title}${theme.fg("muted", " · compaction_stage")}`, 0, 0);
+    },
+
+    renderResult(result, { isPartial }, theme) {
+      if (isPartial) return new Text(theme.fg("warning", "Generating context..."), 0, 0);
+      const errorText = result.content
+        .filter((item) => item.type === "text")
+        .map((item) => item.text)
+        .find((text) => text.startsWith("ORDER-ERROR:"));
+      if (errorText) return new Text(theme.fg("error", errorText), 0, 0);
+      const details = result.details as StageDetails | undefined;
+      if (!details) return new Text(theme.fg("error", "Stage details unavailable"), 0, 0);
+      return new Text(
+        theme.fg("success", `Generated 1,500 context rows for stage ${details.stage}`),
+        0,
+        0,
+      );
     },
   });
 }

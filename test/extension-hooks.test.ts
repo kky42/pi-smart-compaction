@@ -32,6 +32,7 @@ function setup() {
   const handlers = new Map<string, (...args: any[]) => any>();
   smartCompactionExtension({
     on: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler),
+    registerEntryRenderer: () => {},
     getAllTools: () => [], getActiveTools: () => [], appendEntry: () => {},
   } as never);
   return handlers;

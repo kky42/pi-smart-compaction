@@ -43,6 +43,7 @@ import {
   estimateContextTokens,
   prepareMidTurnCompaction,
 } from "./preparation.ts";
+import { registerShadowCheckpointRenderer } from "./rendering.ts";
 import {
   buildToolsPayload,
   callRemoteCompaction,
@@ -182,6 +183,7 @@ function remoteDataFromReplay(
 }
 
 export default function smartCompactionExtension(pi: ExtensionAPI) {
+  registerShadowCheckpointRenderer(pi);
   const state = createRuntimeState();
 
   pi.on("session_start", (_event, ctx) => {

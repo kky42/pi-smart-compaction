@@ -116,6 +116,7 @@ test("formal custom failure returns undefined and abort returns cancel", async (
     const handlers = new Map<string, (...args: any[]) => any>();
     smartCompactionExtension({
       on: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler),
+      registerEntryRenderer: () => {},
       getAllTools: () => [], getActiveTools: () => [], appendEntry: () => {},
     } as never);
     const handler = handlers.get("session_before_compact");

@@ -8,15 +8,20 @@ const { default: extension } = await import(pathToFileURL(join(root, "src", "ind
 assert.equal(typeof extension, "function");
 
 const handlers = new Map();
+const entryRenderers = new Map();
 const api = {
   on(name, handler) {
     handlers.set(name, handler);
+  },
+  registerEntryRenderer(name, renderer) {
+    entryRenderers.set(name, renderer);
   },
   getAllTools() { return []; },
   getActiveTools() { return []; },
   appendEntry() {},
 };
 extension(api);
+assert.equal(typeof entryRenderers.get("pi-smart-compaction-shadow"), "function", "missing shadow renderer");
 for (const name of [
   "context",
   "session_before_compact",
