@@ -1,8 +1,7 @@
 import type { Model } from "@earendil-works/pi-ai";
 import {
-  isDirectOpenAIResponsesModel,
-  isOpenAICodexResponsesModel,
   remoteIdentityMatches,
+  supportsRemoteCompaction,
   type RemoteModelIdentity,
   type ResponseItem,
 } from "./remote-compaction.ts";
@@ -13,10 +12,6 @@ export interface ActiveRemoteReplay {
   checkpointId: string;
   identity: RemoteModelIdentity;
   explicitHistory: ResponseItem[];
-}
-
-export interface RewriteResult {
-  payload: JsonRecord;
 }
 
 export function isJsonRecord(value: unknown): value is JsonRecord {
@@ -31,11 +26,9 @@ export function rewriteProviderPayload(params: {
   payload: JsonRecord;
   model: Model<any>;
   active: ActiveRemoteReplay;
-}): RewriteResult | undefined {
+}): JsonRecord | undefined {
   if (!Array.isArray(params.payload.input)) return undefined;
-  if (!isDirectOpenAIResponsesModel(params.model) && !isOpenAICodexResponsesModel(params.model)) {
-    return undefined;
-  }
+  if (!supportsRemoteCompaction(params.model)) return undefined;
   if (!remoteIdentityMatches(params.active.identity, params.model)) return undefined;
 
   const next: JsonRecord = {
@@ -45,7 +38,7 @@ export function rewriteProviderPayload(params: {
   };
   delete next.messages;
   delete next.previous_response_id;
-  return { payload: next };
+  return next;
 }
 
 export function extractRequestShape(payload: unknown): {

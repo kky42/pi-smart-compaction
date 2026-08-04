@@ -5,204 +5,527 @@ import { join } from "node:path";
 import test from "node:test";
 import type { Model } from "@earendil-works/pi-ai";
 import smartCompactionExtension from "../src/index.ts";
-import { SHADOW_ENTRY_TYPE } from "../src/checkpoint.ts";
+import { REMOTE_ENTRY_TYPE } from "../src/checkpoint.ts";
+import type { CompactionPreparation } from "../src/local-compaction.ts";
 
-const model: Model<any> = {
-  id: "current", name: "Current", provider: "test", api: "test-api",
-  baseUrl: "https://example.test/v1", reasoning: true, input: ["text"],
+const ordinaryModel: Model<any> = {
+  id: "current",
+  name: "Current",
+  provider: "test",
+  api: "test-api",
+  baseUrl: "https://example.test/v1",
+  reasoning: true,
+  input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 1000, maxTokens: 100,
+  contextWindow: 1000,
+  maxTokens: 100,
+};
+const openAIModel: Model<any> = {
+  ...ordinaryModel,
+  id: "gpt-test",
+  provider: "openai",
+  api: "openai-responses",
+  baseUrl: "https://api.openai.com/v1",
 };
 const timestamp = "2026-01-01T00:00:00Z";
 const userEntry = {
-  type: "message", id: "u1", parentId: null, timestamp,
-  message: { role: "user", content: "old", timestamp: 1 },
+  type: "message" as const,
+  id: "u1",
+  parentId: null,
+  timestamp,
+  message: { role: "user" as const, content: "old", timestamp: 1 },
 };
-const shadowEntry = {
-  type: "custom", id: "s1", parentId: "u1", timestamp,
-  customType: SHADOW_ENTRY_TYPE,
-  data: {
-    summary: "summary", firstKeptEntryId: "u1", tokensBefore: 900,
-    sourceLeafId: "u1", coverageThroughEntryId: "u1",
-    localModel: { provider: "test", model: "current", reasoningEffort: "low" },
-  },
+const preparation: CompactionPreparation = {
+  firstKeptEntryId: "u1",
+  messagesToSummarize: [userEntry.message],
+  turnPrefixMessages: [],
+  isSplitTurn: false,
+  tokensBefore: 900,
+  fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+  settings: { enabled: true, reserveTokens: 100, keepRecentTokens: 100 },
 };
 
-function setup() {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function setup(options: { appendEntry?: (type: string, data: unknown) => void } = {}) {
   const handlers = new Map<string, (...args: any[]) => any>();
   smartCompactionExtension({
     on: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler),
-    registerEntryRenderer: () => {},
-    getAllTools: () => [], getActiveTools: () => [], appendEntry: () => {},
+    events: {
+      emit: () => {},
+      on: () => { throw new Error("formal-only extension must not subscribe to task events"); },
+    },
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    appendEntry: options.appendEntry ?? (() => {}),
   } as never);
   return handlers;
 }
 
-function context(branch: any[], overrides: Record<string, unknown> = {}) {
+function context(
+  branch: any[],
+  overrides: Record<string, unknown> = {},
+) {
   return {
-    cwd: process.cwd(), model, thinkingLevel: "medium", signal: undefined,
+    cwd: process.cwd(),
+    model: ordinaryModel,
+    thinkingLevel: "medium",
     modelRegistry: {
-      find: () => model,
+      find: () => ordinaryModel,
       getProvider: () => undefined,
-      getApiKeyAndHeaders: async () => ({ ok: true }),
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
     },
     sessionManager: {
       getLeafId: () => branch.at(-1)?.id ?? null,
       getBranch: () => branch,
+      getEntries: () => branch,
       getSessionId: () => "session",
     },
-    isProjectTrusted: () => false, getSystemPrompt: () => "system",
-    isIdle: () => true, compact: () => {}, hasUI: false, ui: { notify: () => {} },
+    isProjectTrusted: () => false,
+    getSystemPrompt: () => "system",
+    hasUI: false,
+    ui: { notify: () => {} },
     ...overrides,
   };
 }
 
-test("an already-aborted formal request cancels before no-config or shadow handling", async () => {
+function compactEvent(branch: any[], signal = new AbortController().signal) {
+  return {
+    branchEntries: branch,
+    reason: "manual" as const,
+    preparation,
+    signal,
+  };
+}
+
+async function withAgentDir(config: unknown, run: () => Promise<void>): Promise<void> {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const dir = mkdtempSync(join(tmpdir(), "smart-compaction-hooks-"));
+  process.env.PI_CODING_AGENT_DIR = dir;
+  if (config !== undefined) writeFileSync(join(dir, "compaction.json"), JSON.stringify(config));
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("registers only native compaction and remote replay lifecycle hooks", () => {
+  const handlers = setup();
+  for (const name of [
+    "session_before_compact",
+    "session_compact",
+    "before_provider_request",
+    "thinking_level_select",
+  ]) assert.equal(typeof handlers.get(name), "function", `missing ${name}`);
+  assert.equal(handlers.has("context"), false);
+  assert.equal(handlers.has("agent_settled"), false);
+  assert.equal(handlers.has("after_provider_response"), false);
+  assert.equal(handlers.has("message_end"), false);
+});
+
+test("an already-aborted formal request cancels before fallback", async () => {
   const handler = setup().get("session_before_compact");
   assert.ok(handler);
   const controller = new AbortController();
   controller.abort();
-  for (const branch of [[userEntry], [userEntry, shadowEntry]]) {
-    const result = await handler({
-      branchEntries: branch, reason: "manual", preparation: {}, signal: controller.signal,
-    }, context(branch));
-    assert.deepEqual(result, { cancel: true });
-  }
+  assert.deepEqual(
+    await handler(compactEvent([userEntry], controller.signal), context([userEntry])),
+    { cancel: true },
+  );
 });
 
-test("manual compaction refreshes an oversized shadow even when automatic compaction is disabled", async () => {
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "smart-compaction-shadow-refresh-"));
-  process.env.PI_CODING_AGENT_DIR = dir;
-  writeFileSync(join(dir, "settings.json"), JSON.stringify({
-    compaction: { enabled: false, reserveTokens: 500, keepRecentTokens: 100 },
-  }));
-  try {
-    const handler = setup().get("session_before_compact");
-    assert.ok(handler);
-    const largeUser = {
-      ...userEntry,
-      message: { role: "user", content: "x".repeat(4_000), timestamp: 1 },
-    };
-    const finalAssistant = {
-      type: "message", id: "a1", parentId: "s1", timestamp,
-      message: {
-        role: "assistant", provider: "test", api: "test-api", model: "current",
-        content: [{ type: "text", text: "done" }], stopReason: "stop",
-        usage: { input: 900, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 910, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-        timestamp: 2,
-      },
-    };
-    const branch = [largeUser, shadowEntry, finalAssistant];
-    const result = await handler({
-      branchEntries: branch, reason: "manual", preparation: {},
-      signal: new AbortController().signal,
-    }, context(branch));
-    assert.equal(result, undefined);
-  } finally {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("agent_settled waits for formalization and skips it when the agent is busy", async () => {
-  const handler = setup().get("agent_settled");
-  assert.ok(handler);
-  const branch = [userEntry, shadowEntry];
-  let idle = false;
-  let compactCalls = 0;
-  let options: { onError(): void } | undefined;
-  const ctx = context(branch, {
-    isIdle: () => idle,
-    compact: (value: { onError(): void }) => { compactCalls++; options = value; },
-  });
-  await handler({}, ctx);
-  assert.equal(compactCalls, 0);
-
-  idle = true;
-  let settled = false;
-  const pending = handler({}, ctx).then(() => { settled = true; });
-  await Promise.resolve();
-  assert.equal(compactCalls, 1);
-  assert.equal(settled, false);
-  options?.onError();
-  await pending;
-  assert.equal(settled, true);
-});
-
-test("a stream failure after HTTP 200 disables the active remote checkpoint", () => {
-  const handlers = setup();
-  const beforeRequest = handlers.get("before_provider_request");
-  const afterResponse = handlers.get("after_provider_response");
-  const messageEnd = handlers.get("message_end");
-  assert.ok(beforeRequest && afterResponse && messageEnd);
-  const codexModel = {
-    ...model,
-    id: "gpt-test",
-    provider: "openai-codex",
-    api: "openai-codex-responses",
-    baseUrl: "https://chatgpt.com/backend-api",
-  } as Model<any>;
-  const formal = {
-    type: "compaction", id: "c1", parentId: "u1", timestamp,
-    summary: "summary", firstKeptEntryId: "u1", tokensBefore: 900,
-  };
-  const remote = {
-    type: "custom", id: "r1", parentId: "c1", timestamp,
-    customType: "pi-smart-compaction-remote",
-    data: {
-      implementation: "responses_compaction_v2",
-      provider: "openai-codex",
-      api: "openai-codex-responses",
-      model: "gpt-test",
-      baseUrl: "https://chatgpt.com/backend-api",
-      replacementHistory: [{ type: "compaction", encrypted_content: "opaque" }],
-      compactionEntryId: "c1",
-      coverageThroughEntryId: "u1",
-    },
-  };
-  const nextUser = {
-    type: "message", id: "u2", parentId: "r1", timestamp,
-    message: { role: "user", content: "continue", timestamp: 2 },
-  };
-  const branch = [userEntry, formal, remote, nextUser];
-  const ctx = context(branch, { model: codexModel });
-  const first = beforeRequest({ payload: { input: [{ type: "message", role: "user", content: "local" }] } }, ctx);
-  assert.ok(first);
-  afterResponse({ status: 200, headers: {} }, ctx);
-  messageEnd({ message: { role: "assistant", content: [], stopReason: "error" } }, ctx);
-  const second = beforeRequest({ payload: { input: [{ type: "message", role: "user", content: "local" }] } }, ctx);
-  assert.equal(second, undefined);
-});
-
-test("formal compaction skips an extension request for the built-in target", async () => {
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  const dir = mkdtempSync(join(tmpdir(), "smart-compaction-dedup-"));
-  process.env.PI_CODING_AGENT_DIR = dir;
-  writeFileSync(join(dir, "compaction.json"), JSON.stringify({
-    model: "test/current", reasoningEffort: "medium",
-  }));
-  try {
+test("no configuration and ordinary providers delegate directly to Pi built-in", async () => {
+  await withAgentDir(undefined, async () => {
     const handler = setup().get("session_before_compact");
     assert.ok(handler);
     let authCalls = 0;
-    const ctx = context([userEntry], {
+    const result = await handler(compactEvent([userEntry]), context([userEntry], {
       modelRegistry: {
-        find: () => model,
-        getProvider: () => undefined,
-        getApiKeyAndHeaders: async () => { authCalls++; return { ok: true }; },
+        find: () => ordinaryModel,
+        getApiKeyAndHeaders: async () => {
+          authCalls++;
+          return { ok: true, apiKey: "key" };
+        },
       },
-    });
-    const result = await handler({
-      branchEntries: [userEntry], reason: "manual", preparation: {},
-      signal: new AbortController().signal,
-    }, ctx);
+    }));
     assert.equal(result, undefined);
     assert.equal(authCalls, 0);
-  } finally {
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
+});
+
+test("configured local failure delegates to Pi built-in and abort cancels", async () => {
+  await withAgentDir({ reasoningEffort: "low" }, async () => {
+    const handler = setup().get("session_before_compact");
+    assert.ok(handler);
+    const branch = [userEntry];
+    const ctx = context(branch, {
+      modelRegistry: {
+        find: () => ordinaryModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: false, error: "missing auth" }),
+      },
+    });
+    assert.equal(await handler(compactEvent(branch), ctx), undefined);
+
+    const controller = new AbortController();
+    controller.abort();
+    assert.deepEqual(await handler(compactEvent(branch, controller.signal), ctx), { cancel: true });
+  });
+});
+
+test("formal compaction skips an extension request for the exact built-in target", async () => {
+  await withAgentDir({ model: "test/current", reasoningEffort: "medium" }, async () => {
+    const handler = setup().get("session_before_compact");
+    assert.ok(handler);
+    let authCalls = 0;
+    const result = await handler(compactEvent([userEntry]), context([userEntry], {
+      modelRegistry: {
+        find: () => ordinaryModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => {
+          authCalls++;
+          return { ok: true, apiKey: "key" };
+        },
+      },
+    }));
+    assert.equal(result, undefined);
+    assert.equal(authCalls, 0);
+  });
+});
+
+test("remote work is attached only after its exact native compaction", async () => {
+  await withAgentDir(undefined, async () => {
+    const appended: Array<{ type: string; data: any }> = [];
+    const handlers = setup({
+      appendEntry: (type, data) => appended.push({ type, data }),
+    });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+
+    const branch: any[] = [userEntry];
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+      },
+    });
+    const previousFetch = globalThis.fetch;
+    let requestBody: any;
+    globalThis.fetch = (async (_input, init) => {
+      requestBody = JSON.parse(String(init?.body));
+      const sse = [
+        'data: {"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"opaque"}}',
+        "",
+        'data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}',
+        "",
+      ].join("\n");
+      return new Response(sse, { status: 200 });
+    }) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      const compactionEntry = {
+        type: "compaction",
+        id: "c1",
+        parentId: "u1",
+        timestamp,
+        summary: "local summary",
+        firstKeptEntryId: "u1",
+        tokensBefore: 900,
+      };
+      branch.push(compactionEntry);
+      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+
+    assert.equal(requestBody.input.at(-1).type, "compaction_trigger");
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].type, REMOTE_ENTRY_TYPE);
+    assert.equal(appended[0].data.compactionEntryId, "c1");
+    assert.equal(appended[0].data.coverageThroughEntryId, "u1");
+  });
+});
+
+test("remote generation keeps its immutable replay snapshot across async auth", async () => {
+  await withAgentDir(undefined, async () => {
+    const appended: Array<{ type: string; data: any }> = [];
+    const handlers = setup({ appendEntry: (type, data) => appended.push({ type, data }) });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    const beforeRequest = handlers.get("before_provider_request");
+    assert.ok(beforeCompact && afterCompact && beforeRequest);
+
+    const formal = {
+      type: "compaction",
+      id: "c1",
+      parentId: "u1",
+      timestamp,
+      summary: "summary",
+      firstKeptEntryId: "u1",
+      tokensBefore: 900,
+    };
+    const priorRemote = {
+      type: "custom",
+      id: "r1",
+      parentId: "c1",
+      timestamp,
+      customType: REMOTE_ENTRY_TYPE,
+      data: {
+        implementation: "responses_compaction_v2",
+        provider: "openai",
+        api: "openai-responses",
+        model: "gpt-test",
+        baseUrl: "https://api.openai.com/v1",
+        replacementHistory: [{ type: "compaction", encrypted_content: "prior-opaque" }],
+        compactionEntryId: "c1",
+        coverageThroughEntryId: "u1",
+      },
+    };
+    const nextUser = {
+      type: "message",
+      id: "u2",
+      parentId: "r1",
+      timestamp,
+      message: { role: "user", content: "continue", timestamp: 2 },
+    };
+    const branch: any[] = [userEntry, formal, priorRemote, nextUser];
+    const auth = deferred<{ ok: true; apiKey: string }>();
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: () => auth.promise,
+      },
+    });
+    const payload = { input: [{ type: "message", role: "user", content: "local" }] };
+    assert.ok(beforeRequest({ payload }, ctx));
+
+    const previousFetch = globalThis.fetch;
+    let requestBody: any;
+    globalThis.fetch = (async (_input, init) => {
+      requestBody = JSON.parse(String(init?.body));
+      const sse = [
+        'data: {"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"next-opaque"}}',
+        "",
+        'data: {"type":"response.completed","response":{}}',
+        "",
+      ].join("\n");
+      return new Response(sse, { status: 200 });
+    }) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      auth.resolve({ ok: true, apiKey: "key" });
+      const compactionEntry = {
+        type: "compaction",
+        id: "c2",
+        parentId: "u2",
+        timestamp,
+        summary: "next local summary",
+        firstKeptEntryId: "u2",
+        tokensBefore: 1_000,
+      };
+      branch.push(compactionEntry);
+      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+
+    assert.ok(requestBody.input.some(
+      (item: any) => item.type === "compaction" && item.encrypted_content === "prior-opaque",
+    ));
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].data.compactionEntryId, "c2");
+  });
+});
+
+test("aborting while remote authentication is pending does not block native completion", async () => {
+  await withAgentDir(undefined, async () => {
+    const handlers = setup();
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+    const branch: any[] = [userEntry];
+    const controller = new AbortController();
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: () => new Promise(() => {}),
+      },
+    });
+    assert.equal(await beforeCompact(compactEvent(branch, controller.signal), ctx), undefined);
+    controller.abort();
+    const compactionEntry = {
+      type: "compaction",
+      id: "c-aborted-remote",
+      parentId: "u1",
+      timestamp,
+      summary: "local summary",
+      firstKeptEntryId: "u1",
+      tokensBefore: 900,
+    };
+    branch.push(compactionEntry);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        afterCompact({ reason: "manual", compactionEntry }, ctx),
+        new Promise((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error("session_compact remained blocked by remote authentication")),
+            100,
+          );
+        }),
+      ]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  });
+});
+
+test("focused manual compaction remains local-only", async () => {
+  await withAgentDir(undefined, async () => {
+    const appended: Array<{ type: string; data: unknown }> = [];
+    const handlers = setup({ appendEntry: (type, data) => appended.push({ type, data }) });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+    const branch: any[] = [userEntry];
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+      },
+    });
+    const previousFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      throw new Error("focused compaction must not call the remote endpoint");
+    }) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact({
+        ...compactEvent(branch),
+        customInstructions: "Preserve only deployment details.",
+      }, ctx), undefined);
+      const compactionEntry = {
+        type: "compaction",
+        id: "c-focused",
+        parentId: "u1",
+        timestamp,
+        summary: "focused local summary",
+        firstKeptEntryId: "u1",
+        tokensBefore: 900,
+      };
+      branch.push(compactionEntry);
+      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(appended, []);
+  });
+});
+
+test("branches sharing the latest compaction can reuse its remote attachment", () => {
+  const handlers = setup();
+  const beforeRequest = handlers.get("before_provider_request");
+  assert.ok(beforeRequest);
+  const formal = {
+    type: "compaction", id: "c-shared", parentId: "u1", timestamp,
+    summary: "summary", firstKeptEntryId: "u1", tokensBefore: 900,
+  };
+  const remote = {
+    type: "custom", id: "r-sibling", parentId: "c-shared", timestamp,
+    customType: REMOTE_ENTRY_TYPE,
+    data: {
+      implementation: "responses_compaction_v2",
+      provider: "openai",
+      api: "openai-responses",
+      model: "gpt-test",
+      baseUrl: "https://different-endpoint.example/v1",
+      replacementHistory: [{ type: "compaction", encrypted_content: "opaque" }],
+      compactionEntryId: "c-shared",
+      coverageThroughEntryId: "u1",
+    },
+  };
+  const branch = [userEntry, formal];
+  const ctx = context(branch, {
+    model: openAIModel,
+    sessionManager: {
+      getLeafId: () => "c-shared",
+      getBranch: () => branch,
+      getEntries: () => [...branch, remote],
+      getSessionId: () => "session",
+    },
+  });
+  const payload = { input: [{ type: "message", role: "user", content: "local" }] };
+  const first = beforeRequest({ payload }, ctx);
+  const second = beforeRequest({ payload }, ctx);
+  assert.deepEqual(first?.input, remote.data.replacementHistory);
+  assert.deepEqual(second?.input, remote.data.replacementHistory);
+});
+
+test("thinking-level changes invalidate the cached request shape", async () => {
+  await withAgentDir(undefined, async () => {
+    const handlers = setup();
+    const beforeRequest = handlers.get("before_provider_request");
+    const thinkingLevelSelect = handlers.get("thinking_level_select");
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeRequest && thinkingLevelSelect && beforeCompact && afterCompact);
+
+    const branch: any[] = [userEntry];
+    const ctx = context(branch, {
+      model: openAIModel,
+      thinkingLevel: "low",
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+      },
+    });
+    beforeRequest({ payload: { input: [], reasoning: { effort: "high", summary: "auto" } } }, ctx);
+    thinkingLevelSelect({ level: "low", previousLevel: "high" }, ctx);
+
+    const previousFetch = globalThis.fetch;
+    let requestBody: any;
+    globalThis.fetch = (async (_input, init) => {
+      requestBody = JSON.parse(String(init?.body));
+      const sse = [
+        'data: {"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"opaque"}}',
+        "",
+        'data: {"type":"response.completed","response":{}}',
+        "",
+      ].join("\n");
+      return new Response(sse, { status: 200 });
+    }) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      const compactionEntry = {
+        type: "compaction", id: "c-thinking", parentId: "u1", timestamp,
+        summary: "local", firstKeptEntryId: "u1", tokensBefore: 900,
+      };
+      branch.push(compactionEntry);
+      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+    assert.equal(requestBody.reasoning.effort, "low");
+  });
 });

@@ -42,6 +42,7 @@ test("malformed configuration fails closed to an empty extension config", () => 
   assert.ok(parseCompactionConfig("{").warning);
   assert.deepEqual(parseCompactionConfig('{"reasoningEffort":"turbo"}').config, {});
   assert.ok(parseCompactionConfig('{"model":42}').warning);
+  assert.match(parseCompactionConfig('{"model":"invalid"}').warning ?? "", /provider\/model/);
 });
 
 test("missing and blank files are treated as empty", () => {

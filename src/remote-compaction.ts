@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { arch, homedir, platform, release } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { calculateCost, type Model, type Usage } from "@earendil-works/pi-ai";
+import type { Model } from "@earendil-works/pi-ai";
 import { convertToLlm, type ToolInfo } from "@earendil-works/pi-coding-agent";
 
 export type AssistantPhase = "commentary" | "final_answer";
@@ -49,12 +49,10 @@ export interface RemoteModelIdentity {
 export interface RemoteCompactionData extends RemoteModelIdentity {
   implementation: "responses_compaction_v2";
   replacementHistory: ResponseItem[];
-  usage?: Usage;
 }
 
 export interface RemoteCompactionResult {
   output: ResponseItem[];
-  usage?: Usage;
 }
 
 interface ContentLike {
@@ -67,15 +65,16 @@ interface ContentLike {
 
 const IMAGE_OMITTED = "image content omitted because you do not support image input";
 const REMOTE_COMPACTION_FEATURE = "remote_compaction_v2";
-const configuredTimeout = Number(process.env.PI_SMART_COMPACTION_REMOTE_TIMEOUT_MS);
-export const REMOTE_COMPACTION_TIMEOUT_MS = Number.isFinite(configuredTimeout) && configuredTimeout > 0
-  ? configuredTimeout
-  : 120_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 let fallbackInstallationId: string | undefined;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCompactionItem(value: unknown): value is Extract<ResponseItem, { type: "compaction" }> {
+  return isRecord(value) && value.type === "compaction" &&
+    typeof value.encrypted_content === "string" && value.encrypted_content.trim().length > 0;
 }
 
 export function normalizeBaseUrl(value: unknown): string | undefined {
@@ -89,27 +88,20 @@ export function normalizeBaseUrl(value: unknown): string | undefined {
   }
 }
 
-export function hostnameFromBaseUrl(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value.trim()) return undefined;
-  try {
-    return new URL(value).hostname.toLowerCase();
-  } catch {
-    return undefined;
-  }
+function isResponsesModel(
+  model: unknown,
+  provider: string,
+  api: string,
+): model is Model<any> {
+  return isRecord(model) && model.provider === provider && model.api === api;
 }
 
 export function isDirectOpenAIResponsesModel(model: unknown): model is Model<any> {
-  if (!isRecord(model)) return false;
-  if (model.provider !== "openai" || model.api !== "openai-responses") return false;
-  const host = hostnameFromBaseUrl(model.baseUrl);
-  return host === undefined || host === "api.openai.com";
+  return isResponsesModel(model, "openai", "openai-responses");
 }
 
 export function isOpenAICodexResponsesModel(model: unknown): model is Model<any> {
-  if (!isRecord(model)) return false;
-  if (model.provider !== "openai-codex" || model.api !== "openai-codex-responses") return false;
-  const host = hostnameFromBaseUrl(model.baseUrl);
-  return host === undefined || host === "chatgpt.com";
+  return isResponsesModel(model, "openai-codex", "openai-codex-responses");
 }
 
 export function supportsRemoteCompaction(model: unknown): model is Model<any> {
@@ -117,11 +109,12 @@ export function supportsRemoteCompaction(model: unknown): model is Model<any> {
 }
 
 export function remoteModelIdentity(model: Model<any>): RemoteModelIdentity {
+  const baseUrl = normalizeBaseUrl(model.baseUrl);
   return {
     provider: String(model.provider),
     api: String(model.api),
     model: model.id,
-    ...(normalizeBaseUrl(model.baseUrl) ? { baseUrl: normalizeBaseUrl(model.baseUrl) } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
   };
 }
 
@@ -130,8 +123,7 @@ export function remoteIdentityMatches(identity: RemoteModelIdentity, model: Mode
   return (
     identity.provider === current.provider &&
     identity.api === current.api &&
-    identity.model === current.model &&
-    identity.baseUrl === current.baseUrl
+    identity.model === current.model
   );
 }
 
@@ -365,62 +357,22 @@ function callId(item: ResponseItem): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-function outputType(type: string): string | undefined {
-  if (type === "function_call" || type === "local_shell_call") return "function_call_output";
-  if (type === "tool_search_call") return "tool_search_output";
-  if (type === "custom_tool_call") return "custom_tool_call_output";
-  return undefined;
-}
-
-function syntheticOutput(item: ResponseItem): ResponseItem | undefined {
-  const id = callId(item);
-  if (!id) return undefined;
-  if (item.type === "tool_search_call") {
-    return { type: "tool_search_output", call_id: id, status: "completed", execution: "client", tools: [] };
-  }
-  if (item.type === "custom_tool_call") {
-    return { type: "custom_tool_call_output", call_id: id, output: "aborted" };
-  }
-  if (item.type === "function_call" || item.type === "local_shell_call") {
-    return { type: "function_call_output", call_id: id, output: "aborted" };
-  }
-  return undefined;
-}
-
 function normalizeCallPairs(items: ResponseItem[]): ResponseItem[] {
-  const callIds = new Map<string, Set<string>>();
-  for (const item of items) {
-    const id = callId(item);
-    const type = outputType(item.type);
-    if (id && type) {
-      const ids = callIds.get(type) ?? new Set<string>();
-      ids.add(id);
-      callIds.set(type, ids);
-    }
-  }
-
-  const withoutOrphans = items.filter((item) => {
-    const id = callId(item);
-    if (item.type === "function_call_output") return Boolean(id && callIds.get("function_call_output")?.has(id));
-    if (item.type === "custom_tool_call_output") return Boolean(id && callIds.get("custom_tool_call_output")?.has(id));
-    if (item.type === "tool_search_output") {
-      return item.execution === "server" || Boolean(id && callIds.get("tool_search_output")?.has(id));
-    }
-    return true;
+  const callIds = new Set(
+    items.flatMap((item) => item.type === "function_call" && callId(item) ? [callId(item)!] : []),
+  );
+  const paired = items.filter(
+    (item) => item.type !== "function_call_output" || callIds.has(callId(item) ?? ""),
+  );
+  const outputIds = new Set(
+    paired.flatMap((item) => item.type === "function_call_output" && callId(item) ? [callId(item)!] : []),
+  );
+  return paired.flatMap((item) => {
+    const id = item.type === "function_call" ? callId(item) : undefined;
+    return id && !outputIds.has(id)
+      ? [item, { type: "function_call_output", call_id: id, output: "aborted" }]
+      : [item];
   });
-
-  const result: ResponseItem[] = [];
-  for (const item of withoutOrphans) {
-    result.push(item);
-    const expected = outputType(item.type);
-    const id = callId(item);
-    if (!expected || !id) continue;
-    if (!withoutOrphans.some((candidate) => candidate.type === expected && callId(candidate) === id)) {
-      const output = syntheticOutput(item);
-      if (output) result.push(output);
-    }
-  }
-  return result;
 }
 
 function stripImages(item: ResponseItem): ResponseItem {
@@ -430,14 +382,13 @@ function stripImages(item: ResponseItem): ResponseItem {
       part.type === "input_image" ? { type: "input_text", text: IMAGE_OMITTED } : part,
     );
   }
-  if ((next.type === "function_call_output" || next.type === "custom_tool_call_output") && Array.isArray(next.output)) {
+  if (next.type === "function_call_output" && Array.isArray(next.output)) {
     next.output = next.output.map((part) =>
       isRecord(part) && part.type === "input_image"
         ? { type: "input_text", text: IMAGE_OMITTED }
         : part,
     );
   }
-  if (next.type === "image_generation_call" && typeof next.result === "string") next.result = "";
   return next;
 }
 
@@ -445,8 +396,7 @@ export function normalizeResponseItemsForPrompt(
   items: ResponseItem[],
   model: Pick<Model<any>, "input">,
 ): ResponseItem[] {
-  const cloned = items.filter((item) => item.type !== "ghost_snapshot").map(cloneItem);
-  const paired = normalizeCallPairs(cloned);
+  const paired = normalizeCallPairs(items.map(cloneItem));
   return model.input.includes("image") ? paired : paired.map(stripImages);
 }
 
@@ -494,11 +444,7 @@ export function buildRemoteCompactionHistory(
   compactionItem: ResponseItem,
   keepRecentTokens: number,
 ): ResponseItem[] {
-  if (
-    compactionItem.type !== "compaction" ||
-    typeof compactionItem.encrypted_content !== "string" ||
-    !compactionItem.encrypted_content.trim()
-  ) {
+  if (!isCompactionItem(compactionItem)) {
     throw new Error("Responses compaction v2 did not return a valid compaction item.");
   }
   return [
@@ -566,10 +512,8 @@ export function parseSseData(text: string): unknown[] {
 
 export function parseRemoteCompactionEvents(events: unknown[]): {
   compactionItem: ResponseItem;
-  usage?: unknown;
 } {
   let completed = false;
-  let usage: unknown;
   const compactionItems: ResponseItem[] = [];
   for (const event of events) {
     if (!isRecord(event)) continue;
@@ -584,48 +528,17 @@ export function parseRemoteCompactionEvents(events: unknown[]): {
     if (event.type === "response.output_item.done" && isRecord(event.item) && event.item.type === "compaction") {
       compactionItems.push(event.item as ResponseItem);
     }
-    if (event.type === "response.completed") {
-      completed = true;
-      usage = isRecord(event.response) ? event.response.usage : undefined;
-    }
+    if (event.type === "response.completed") completed = true;
   }
   if (!completed) throw new Error("Responses compaction v2 stream ended before response.completed.");
   if (compactionItems.length !== 1) {
     throw new Error(`Responses compaction v2 expected exactly one compaction item, got ${compactionItems.length}.`);
   }
   const compactionItem = compactionItems[0];
-  if (
-    compactionItem.type !== "compaction" ||
-    typeof compactionItem.encrypted_content !== "string" ||
-    !compactionItem.encrypted_content.trim()
-  ) {
+  if (!isCompactionItem(compactionItem)) {
     throw new Error("Responses compaction v2 returned an invalid compaction item.");
   }
-  return { compactionItem, usage };
-}
-
-function parseUsage(model: Model<any>, value: unknown): Usage | undefined {
-  if (!isRecord(value)) return undefined;
-  const input = typeof value.input_tokens === "number" ? value.input_tokens : 0;
-  const output = typeof value.output_tokens === "number" ? value.output_tokens : 0;
-  const totalTokens = typeof value.total_tokens === "number" ? value.total_tokens : input + output;
-  const details = isRecord(value.input_tokens_details) ? value.input_tokens_details : undefined;
-  const cacheRead = typeof details?.cached_tokens === "number" ? details.cached_tokens : 0;
-  const cacheWrite = typeof details?.cache_creation_tokens === "number"
-    ? details.cache_creation_tokens
-    : typeof details?.cache_write_tokens === "number"
-      ? details.cache_write_tokens
-      : 0;
-  const usage: Usage = {
-    input: Math.max(0, input - cacheRead - cacheWrite),
-    output,
-    cacheRead,
-    cacheWrite,
-    totalTokens,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-  calculateCost(model, usage);
-  return usage;
+  return { compactionItem };
 }
 
 export async function callRemoteCompaction(params: {
@@ -642,35 +555,18 @@ export async function callRemoteCompaction(params: {
   keepRecentTokens: number;
   signal?: AbortSignal;
   fetchFn?: typeof fetch;
-  timeoutMs?: number;
 }): Promise<RemoteCompactionResult> {
-  if (!supportsRemoteCompaction(params.model)) {
-    throw new Error("Responses compaction v2 is not supported for this model.");
-  }
-  const controller = new AbortController();
-  const timeoutMs = params.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS;
-  let timedOut = false;
-  const onAbort = () => controller.abort(params.signal?.reason);
-  if (params.signal?.aborted) onAbort();
-  else params.signal?.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error("Responses compaction v2 timed out."));
-  }, timeoutMs);
   let rejectAborted!: (error: Error) => void;
   const aborted = new Promise<never>((_resolve, reject) => {
     rejectAborted = reject;
   });
-  const onCombinedAbort = () => {
-    const error = timedOut
-      ? new Error("Responses compaction v2 timed out.")
-      : params.signal?.reason instanceof Error
-        ? params.signal.reason
-        : new DOMException("The operation was aborted.", "AbortError");
-    rejectAborted(error);
-  };
-  if (controller.signal.aborted) onCombinedAbort();
-  else controller.signal.addEventListener("abort", onCombinedAbort, { once: true });
+  const onAbort = () => rejectAborted(
+    params.signal?.reason instanceof Error
+      ? params.signal.reason
+      : new DOMException("The operation was aborted.", "AbortError"),
+  );
+  if (params.signal?.aborted) onAbort();
+  else params.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
     return await Promise.race([aborted, (async () => {
@@ -678,7 +574,7 @@ export async function callRemoteCompaction(params: {
         method: "POST",
         headers: buildRemoteCompactionHeaders(params),
         body: JSON.stringify(buildRemoteCompactionRequestBody(params)),
-        signal: controller.signal,
+        signal: params.signal,
       });
       if (!response.ok) {
         const text = await response.text().catch(() => "");
@@ -687,13 +583,10 @@ export async function callRemoteCompaction(params: {
       const parsed = parseRemoteCompactionEvents(parseSseData(await response.text()));
       return {
         output: buildRemoteCompactionHistory(params.input, parsed.compactionItem, params.keepRecentTokens),
-        usage: parseUsage(params.model, parsed.usage),
       };
     })()]);
   } finally {
-    clearTimeout(timer);
     params.signal?.removeEventListener("abort", onAbort);
-    controller.signal.removeEventListener("abort", onCombinedAbort);
   }
 }
 
@@ -705,7 +598,6 @@ export function toRemoteCompactionData(
     implementation: "responses_compaction_v2",
     ...remoteModelIdentity(model),
     replacementHistory: result.output.map(cloneItem),
-    ...(result.usage ? { usage: result.usage } : {}),
   };
 }
 
@@ -722,13 +614,6 @@ export function isRemoteCompactionData(value: unknown): value is RemoteCompactio
     (item): item is ResponseItem => isRecord(item) && typeof item.type === "string",
   );
   const compactions = items.filter((item) => item.type === "compaction");
-  const encrypted = compactions.length === 1
-    ? (compactions[0] as Record<string, unknown>).encrypted_content
-    : undefined;
-  return (
-    items.length === value.replacementHistory.length &&
-    compactions.length === 1 &&
-    typeof encrypted === "string" &&
-    encrypted.trim().length > 0
-  );
+  return items.length === value.replacementHistory.length &&
+    compactions.length === 1 && isCompactionItem(compactions[0]);
 }

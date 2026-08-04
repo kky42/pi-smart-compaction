@@ -41,9 +41,9 @@ test("direct OpenAI replay always uses explicit history with local-only storage"
     model: model(), active,
   });
   assert.ok(result);
-  assert.deepEqual(result.payload.input, [artifact]);
-  assert.equal("previous_response_id" in result.payload, false);
-  assert.equal(result.payload.store, false);
+  assert.deepEqual(result.input, [artifact]);
+  assert.equal("previous_response_id" in result, false);
+  assert.equal(result.store, false);
 });
 
 test("replay sends the complete newly accumulated explicit history", () => {
@@ -54,9 +54,9 @@ test("replay sends the complete newly accumulated explicit history", () => {
     active: { ...active, explicitHistory: [artifact, user] },
   });
   assert.ok(result);
-  assert.deepEqual(result.payload.input, [artifact, user]);
-  assert.equal(result.payload.store, false);
-  assert.equal("previous_response_id" in result.payload, false);
+  assert.deepEqual(result.input, [artifact, user]);
+  assert.equal(result.store, false);
+  assert.equal("previous_response_id" in result, false);
 });
 
 test("Codex also keeps store false and emits full explicit history", () => {
@@ -70,7 +70,7 @@ test("Codex also keeps store false and emits full explicit history", () => {
     },
   });
   assert.ok(result);
-  assert.equal(result.payload.store, false);
-  assert.equal("previous_response_id" in result.payload, false);
-  assert.deepEqual(result.payload.input, [artifact]);
+  assert.equal(result.store, false);
+  assert.equal("previous_response_id" in result, false);
+  assert.deepEqual(result.input, [artifact]);
 });

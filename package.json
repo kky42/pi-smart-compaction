@@ -1,9 +1,9 @@
 {
   "name": "@kky42/pi-smart-compaction",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": false,
   "type": "module",
-  "description": "Mid-turn Pi compaction with configurable local models and optional OpenAI Responses compaction v2.",
+  "description": "Pi-native compaction with configurable summary models and optional OpenAI Responses artifacts.",
   "license": "MIT",
   "author": "kky42",
   "repository": {
@@ -29,9 +29,6 @@
   },
   "files": [
     "src",
-    "scripts",
-    "tests/live",
-    "docs/images",
     "README.md",
     "LICENSE"
   ],
@@ -43,8 +40,7 @@
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-ai": {
@@ -54,9 +50,6 @@
       "optional": true
     },
     "@earendil-works/pi-coding-agent": {
-      "optional": true
-    },
-    "@earendil-works/pi-tui": {
       "optional": true
     }
   },
@@ -71,7 +64,6 @@
     "@earendil-works/pi-agent-core": "0.83.0",
     "@earendil-works/pi-ai": "0.83.0",
     "@earendil-works/pi-coding-agent": "0.83.0",
-    "@earendil-works/pi-tui": "0.83.0",
     "@types/node": "24.12.0",
     "typescript": "5.9.3"
   }

@@ -1,48 +1,33 @@
 # pi-smart-compaction
 
-Smart compaction for Pi 0.83+: keep long tool-call loops running, use native OpenAI/Codex remote compaction, and choose a dedicated local compaction model.
+Native-lifecycle compaction for Pi 0.83+: choose a dedicated local summary model and optionally reuse OpenAI Responses compaction artifacts.
 
-## Mid-turn compaction in action
+## How it works
 
-Smart compaction runs between model requests without ending the agent turn. Each successful mid-turn compaction leaves a durable Pi-native card in the session history, labeled as remote or local. Press `Ctrl+O` to expand it: local cards show the saved summary, while remote cards show the local fallback summary and remote model metadata without exposing the opaque remote artifact. Pi's existing end-of-run compaction notification is unchanged.
+Pi remains the sole owner of compaction timing. The extension does not add threshold checks, compact between tool calls, create shadow checkpoints, or start synthetic continuations. Pi's existing `compaction.enabled`, `reserveTokens`, and `keepRecentTokens` settings decide when automatic compaction runs, and `/compact` continues to use Pi's native lifecycle.
 
-Both screenshots are from real interactive Pi sessions: Tool call 1 completes, compaction runs, and Tool call 2 starts immediately afterward.
+When Pi starts a compaction:
 
-### Remote compaction
+1. If `compaction.json` selects a different model or reasoning effort, the extension asks that target to generate Pi's portable summary.
+2. If that attempt fails, the extension returns control to Pi, which runs its built-in compaction once with the current session model.
+3. If no override is configured, or the configured target exactly matches Pi's built-in target, Pi handles the local summary directly.
 
-Eligible OpenAI and Codex sessions prefer Responses compaction v2:
+For models using the `openai` + `openai-responses` or `openai-codex` + `openai-codex-responses` pairing, the extension also starts Responses compaction v2 from the same native branch snapshot. A successful artifact is attached to the completed Pi compaction and preferred for compatible provider requests. The normal Pi summary remains canonical and is used when the latest compaction has no compatible artifact. Focused `/compact <instructions>` requests stay local-only because the remote protocol cannot preserve Pi's custom summary focus.
 
-![Remote smart compaction between two tool calls](docs/images/remote-compaction.png)
-
-### Local compaction
-
-The local path uses the configured compaction model. This session used `deepseek/deepseek-v4-flash` with `high` reasoning:
-
-![Local smart compaction with DeepSeek between two tool calls](docs/images/local-compaction.png)
-
-## Three advantages
-
-### 1. Compaction between tool calls
-
-Compaction runs before every model request. When a tool result crosses Pi's threshold, the next request uses compacted context without ending the agent run or adding a synthetic continuation. A live E2E completed 10 oversized tool stages and 10 mid-run compactions from one user message.
-
-### 2. Native OpenAI and Codex remote compaction
-
-Eligible direct OpenAI and Codex providers prefer Responses compaction v2. If it fails or becomes incompatible, the local Pi summary remains available as the fallback.
-
-### 3. A dedicated local compaction model
-
-Use a separate model and reasoning effort for local summaries while keeping Pi's built-in prompt and public `compact()`. Mid-run failures retry the working model; formal failures fall back to Pi.
+| Working provider | Portable summary | Optional request replay |
+|---|---|---|
+| `openai` + `openai-responses`, or `openai-codex` + `openai-codex-responses` | Configured target, then Pi built-in | Responses compaction v2 artifact |
+| Other providers | Configured target, then Pi built-in | None |
 
 ## Install
 
-Install the package from npm:
+From npm:
 
 ```bash
 pi install npm:@kky42/pi-smart-compaction
 ```
 
-Or install the current source directly from GitHub:
+Or from GitHub:
 
 ```bash
 pi install git:github.com/kky42/pi-smart-compaction
@@ -50,9 +35,7 @@ pi install git:github.com/kky42/pi-smart-compaction
 
 ## Configure
 
-Pi's existing `compaction.enabled`, `reserveTokens`, and `keepRecentTokens` settings remain authoritative; the extension adds no threshold settings.
-
-To choose a dedicated local compaction model or reasoning effort, create `~/.pi/agent/compaction.json`:
+Create `~/.pi/agent/compaction.json`:
 
 ```json
 {
@@ -61,6 +44,37 @@ To choose a dedicated local compaction model or reasoning effort, create `~/.pi/
 }
 ```
 
-Both fields are optional. Omitted values inherit the current session settings and are clamped to the target model. The same local route applies to `/compact`; supported OpenAI/Codex remote compaction is automatic.
+Both fields are optional:
 
-Here, "local" means Pi-managed, not necessarily on-device. The extension generates this summary in parallel as a ready fallback even when eligible remote compaction succeeds, so the configured local model also receives the context being summarized.
+- `model` uses a `provider/model` selector.
+- `reasoningEffort` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` and is clamped to the selected model.
+- Omitted fields inherit the current session target.
+- Missing or empty configuration leaves local compaction entirely to Pi.
+
+Remote attempts have no extension-defined timeout. They run alongside local compaction until they succeed, fail, or Pi cancels the compaction.
+
+"Local" means a portable Pi summary, not necessarily an on-device model. The selected compaction model receives the context being summarized. Eligible OpenAI or Codex sessions also send that context to their current Responses endpoint to create the optional remote artifact. Eligibility uses only provider and API type; custom `baseUrl` values are not filtered.
+
+## Fallback behavior
+
+- Configured local success: Pi commits that `CompactionResult`.
+- Configured local failure: Pi runs its built-in compaction once.
+- Remote failure: local compaction continues normally and no artifact is attached.
+- Remote replay failure: the current request fails normally; the extension does not classify the error, retry it, or disable the artifact. A later compatible request reuses the artifact.
+- Cancellation: the extension cancels instead of starting another fallback request.
+
+Existing sessions containing old `pi-smart-compaction-shadow` entries remain readable. Those entries are no longer generated or used as context.
+
+## Live validation
+
+The unit and smoke suite runs without provider access:
+
+```bash
+npm test
+```
+
+Run the opt-in real-provider RPC matrix with existing Pi credentials:
+
+```bash
+PI_SMART_COMPACTION_LIVE=1 npm run test:live
+```

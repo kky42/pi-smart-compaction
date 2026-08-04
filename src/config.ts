@@ -3,9 +3,7 @@ import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, type Model } from "@earendil-works/pi-ai";
 import {
-  DEFAULT_COMPACTION_SETTINGS,
   getAgentDir,
-  SettingsManager,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 
@@ -57,7 +55,7 @@ export function parseCompactionConfig(text: string): LoadedCompactionConfig {
 
   const config: CompactionConfig = {};
   if (value.model !== undefined) {
-    if (typeof value.model !== "string" || !value.model.trim()) {
+    if (typeof value.model !== "string" || !parseModelSelector(value.model.trim())) {
       return { config: {}, warning: "compaction.json model must be a non-empty provider/model string." };
     }
     config.model = value.model.trim();
@@ -91,14 +89,6 @@ export function loadCompactionConfig(path = compactionConfigPath()): LoadedCompa
     if (code === "ENOENT") return { config: {} };
     const message = error instanceof Error ? error.message : String(error);
     return { config: {}, warning: `Could not read compaction.json: ${message}` };
-  }
-}
-
-export function loadPiCompactionSettings(cwd: string, projectTrusted: boolean) {
-  try {
-    return SettingsManager.create(cwd, undefined, { projectTrusted }).getCompactionSettings();
-  } catch {
-    return { ...DEFAULT_COMPACTION_SETTINGS };
   }
 }
 

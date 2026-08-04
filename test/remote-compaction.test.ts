@@ -13,6 +13,7 @@ import {
   parseRemoteCompactionEvents,
   parseSseData,
   remoteCompactionEndpointUrl,
+  remoteIdentityMatches,
 } from "../src/remote-compaction.ts";
 
 function model(overrides: Partial<Model<any>> = {}): Model<any> {
@@ -31,15 +32,37 @@ function model(overrides: Partial<Model<any>> = {}): Model<any> {
   };
 }
 
-test("strict eligibility rejects proxies and Azure", () => {
+test("eligibility depends only on provider and Responses API", () => {
   assert.equal(isDirectOpenAIResponsesModel(model()), true);
-  assert.equal(isDirectOpenAIResponsesModel(model({ baseUrl: "https://proxy.example/v1" })), false);
-  assert.equal(isDirectOpenAIResponsesModel(model({ provider: "azure-openai-responses", baseUrl: "https://x.openai.azure.com" })), false);
-  assert.equal(isOpenAICodexResponsesModel(model({ provider: "openai-codex", api: "openai-codex-responses", baseUrl: "https://chatgpt.com/backend-api" })), true);
+  assert.equal(isDirectOpenAIResponsesModel(model({ baseUrl: "https://proxy.example/v1" })), true);
+  assert.equal(isDirectOpenAIResponsesModel(model({ baseUrl: "not a URL" })), true);
+  assert.equal(isDirectOpenAIResponsesModel(model({ provider: "other" })), false);
+  assert.equal(isDirectOpenAIResponsesModel(model({ api: "openai-completions" })), false);
+
+  const codex = { provider: "openai-codex", api: "openai-codex-responses" } as const;
+  assert.equal(isOpenAICodexResponsesModel(model({ ...codex, baseUrl: "https://proxy.example" })), true);
+  assert.equal(isOpenAICodexResponsesModel(model({ ...codex, baseUrl: "not a URL" })), true);
+  assert.equal(isOpenAICodexResponsesModel(model({ ...codex, provider: "other" })), false);
 });
 
-test("builds direct and Codex Responses endpoints", () => {
+test("remote identity matches provider, API, and model but not endpoint", () => {
+  const identity = {
+    provider: "openai",
+    api: "openai-responses",
+    model: "gpt-test",
+    baseUrl: "https://old.example/v1",
+  };
+  assert.equal(remoteIdentityMatches(identity, model()), true);
+  assert.equal(remoteIdentityMatches(identity, model({ id: "other" })), false);
+  assert.equal(remoteIdentityMatches(identity, model({ provider: "other" })), false);
+});
+
+test("builds direct, custom, and Codex Responses endpoints", () => {
   assert.equal(remoteCompactionEndpointUrl(model()), "https://api.openai.com/v1/responses");
+  assert.equal(
+    remoteCompactionEndpointUrl(model({ baseUrl: "https://proxy.example/openai" })),
+    "https://proxy.example/openai/v1/responses",
+  );
   assert.equal(
     remoteCompactionEndpointUrl(model({ provider: "openai-codex", api: "openai-codex-responses", baseUrl: "https://chatgpt.com/backend-api" })),
     "https://chatgpt.com/backend-api/codex/responses",
@@ -137,14 +160,15 @@ test("remote history retains recent real users plus one opaque item", () => {
   assert.equal(history.filter((item) => item.type === "compaction").length, 1);
 });
 
-test("a hung remote transport is bounded by the internal timeout", async () => {
-  const started = Date.now();
-  await assert.rejects(callRemoteCompaction({
+test("an abort signal cancels a pending remote transport", async () => {
+  const controller = new AbortController();
+  const pending = callRemoteCompaction({
     model: model(), apiKey: "key", input: [], tools: [], parallelToolCalls: true,
-    keepRecentTokens: 10, timeoutMs: 20,
+    keepRecentTokens: 10, signal: controller.signal,
     fetchFn: (() => new Promise<Response>(() => {})) as typeof fetch,
-  }), /timed out/);
-  assert.ok(Date.now() - started < 1_000);
+  });
+  controller.abort(new Error("cancel remote compaction"));
+  await assert.rejects(pending, /cancel remote compaction/);
 });
 
 test("fetch transport parses a successful remote compaction", async () => {
@@ -160,5 +184,5 @@ test("fetch transport parses a successful remote compaction", async () => {
     fetchFn: async () => new Response(sse, { status: 200 }),
   });
   assert.equal(result.output.at(-1)?.type, "compaction");
-  assert.equal(result.usage?.totalTokens, 12);
+  assert.equal("usage" in result, false);
 });
