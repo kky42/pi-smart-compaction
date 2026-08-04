@@ -112,7 +112,7 @@ export default function (pi: ExtensionAPI) {
 `);
 
 const wrapperPath = join(root, "smart-compaction-with-test-clock.ts");
-const indexUrl = new URL("../../src/index.ts", import.meta.url).href;
+const indexUrl = new URL("../../index.ts", import.meta.url).href;
 await writeFile(wrapperPath, `
 import { createSmartCompactionExtension } from ${JSON.stringify(indexUrl)};
 export default createSmartCompactionExtension({

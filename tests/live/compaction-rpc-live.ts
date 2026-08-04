@@ -32,7 +32,7 @@ if (process.env.PI_SMART_COMPACTION_LIVE !== "1") {
 }
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const extensionPath = join(repoRoot, "src", "index.ts");
+const extensionPath = join(repoRoot, "index.ts");
 const models = (process.env.PI_SMART_COMPACTION_LIVE_MODELS ??
   "deepseek/deepseek-v4-flash,openai-codex/gpt-5.6-luna")
   .split(",")

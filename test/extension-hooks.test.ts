@@ -6,7 +6,7 @@ import test from "node:test";
 import type { Model } from "@earendil-works/pi-ai";
 import smartCompactionExtension, {
   createSmartCompactionExtension,
-} from "../src/index.ts";
+} from "../index.ts";
 import { REMOTE_ENTRY_TYPE } from "../src/checkpoint.ts";
 import type { CompactionPreparation } from "../src/local-compaction.ts";
 import {
