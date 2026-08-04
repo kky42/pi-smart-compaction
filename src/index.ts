@@ -1,6 +1,7 @@
 import type { Model } from "@earendil-works/pi-ai";
 import {
   buildSessionContext,
+  type CompactionEntry,
   type ExtensionAPI,
   type ExtensionContext,
   type SessionEntry,
@@ -66,6 +67,35 @@ function loadConfig(state: RuntimeState, ctx: ExtensionContext): CompactionConfi
   const loaded = loadCompactionConfig();
   reportConfigWarning(state, ctx, loaded.warning);
   return loaded.config;
+}
+
+function matchesCompactionCoverage(
+  entries: SessionEntry[],
+  sourceLeafId: string,
+  compactionEntry: CompactionEntry,
+): boolean {
+  const entriesById = new Map(entries.map((entry) => [entry.id, entry]));
+  const persistedCompaction = entriesById.get(compactionEntry.id);
+  if (
+    !persistedCompaction ||
+    persistedCompaction.type !== "compaction" ||
+    persistedCompaction.parentId !== compactionEntry.parentId
+  ) return false;
+
+  const visited = new Set<string>();
+  let current: SessionEntry | undefined = persistedCompaction;
+  while (current) {
+    if (visited.has(current.id)) return false;
+    visited.add(current.id);
+    if (current.id === sourceLeafId) return current.id !== compactionEntry.id;
+    if (current.id !== compactionEntry.id && current.type === "compaction") return false;
+    current = current.parentId === null ? undefined : entriesById.get(current.parentId);
+  }
+  return false;
+}
+
+function isLatestFormalCompaction(branch: SessionEntry[], compactionEntryId: string): boolean {
+  return [...branch].reverse().find((entry) => entry.type === "compaction")?.id === compactionEntryId;
 }
 
 function buildRemoteReplay(
@@ -162,8 +192,8 @@ function registerSmartCompactionExtension(
     clearPendingFormal(state);
     if (event.signal.aborted) return { cancel: true };
 
-    const sourceLeafId = ctx.sessionManager.getLeafId();
     const branch = event.branchEntries;
+    const sourceLeafId = branch.at(-1)?.id;
     const focused = Boolean(event.customInstructions?.trim());
     if (!focused && sourceLeafId && ctx.model && supportsRemoteCompaction(ctx.model)) {
       try {
@@ -199,6 +229,7 @@ function registerSmartCompactionExtension(
         state.pendingFormal = {
           sourceLeafId,
           reason: event.reason,
+          willRetry: event.willRetry,
           coverageThroughEntryId: sourceLeafId,
           controller,
           promise,
@@ -239,7 +270,13 @@ function registerSmartCompactionExtension(
     if (!pending) return;
     if (
       pending.reason !== event.reason ||
-      event.compactionEntry.parentId !== pending.sourceLeafId
+      pending.willRetry !== event.willRetry ||
+      !matchesCompactionCoverage(
+        ctx.sessionManager.getEntries(),
+        pending.sourceLeafId,
+        event.compactionEntry,
+      ) ||
+      !isLatestFormalCompaction(ctx.sessionManager.getBranch(), event.compactionEntry.id)
     ) {
       pending.controller.abort();
       return;
@@ -251,9 +288,7 @@ function registerSmartCompactionExtension(
       timer: dependencies.remoteCompletionTimer,
     });
     if (!remote) return;
-    const branch = ctx.sessionManager.getBranch();
-    const latestFormal = [...branch].reverse().find((entry) => entry.type === "compaction");
-    if (!latestFormal || latestFormal.id !== event.compactionEntry.id) return;
+    if (!isLatestFormalCompaction(ctx.sessionManager.getBranch(), event.compactionEntry.id)) return;
     const attachment: RemoteCompactionAttachment = {
       ...remote,
       compactionEntryId: event.compactionEntry.id,

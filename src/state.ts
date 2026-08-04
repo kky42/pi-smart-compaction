@@ -7,6 +7,7 @@ import type {
 export interface PendingFormalRemote {
   sourceLeafId: string;
   reason: "manual" | "threshold" | "overflow";
+  willRetry: boolean;
   coverageThroughEntryId: string;
   controller: AbortController;
   promise: Promise<RemoteCompactionData | undefined>;

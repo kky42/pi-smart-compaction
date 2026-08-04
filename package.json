@@ -1,6 +1,6 @@
 {
   "name": "@kky42/pi-smart-compaction",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": false,
   "type": "module",
   "description": "Pi-native compaction with configurable summary models and optional OpenAI Responses artifacts.",

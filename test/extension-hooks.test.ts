@@ -146,6 +146,7 @@ function compactEvent(branch: any[], signal = new AbortController().signal) {
   return {
     branchEntries: branch,
     reason: "manual" as const,
+    willRetry: false,
     preparation,
     signal,
   };
@@ -324,7 +325,7 @@ test("remote work completed before local compaction is attached to its exact ent
         tokensBefore: 900,
       };
       branch.push(compactionEntry);
-      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+      await afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
     } finally {
       globalThis.fetch = previousFetch;
     }
@@ -333,6 +334,99 @@ test("remote work completed before local compaction is attached to its exact ent
     assert.equal(appended.length, 1);
     assert.equal(appended[0].type, REMOTE_ENTRY_TYPE);
     assert.equal(appended[0].data.compactionEntryId, "c1");
+    assert.equal(appended[0].data.coverageThroughEntryId, "u1");
+  });
+});
+
+test("a persistence entry added during compaction does not invalidate the remote artifact", async () => {
+  await withAgentDir(undefined, async () => {
+    const appended: Array<{ type: string; data: any }> = [];
+    const handlers = setup({ appendEntry: (type, data) => appended.push({ type, data }) });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+
+    const branch: any[] = [userEntry];
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+      },
+    });
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = (async () => successfulRemoteResponse("goal-persistence")) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      await flushMicrotasks();
+      const goalPersistence = {
+        type: "custom",
+        id: "g1",
+        parentId: "u1",
+        timestamp,
+        customType: "pi-goal-state",
+        data: { status: "active" },
+      };
+      const compactionEntry = formalCompaction("c-goal-persistence", goalPersistence.id);
+      branch.push(goalPersistence, compactionEntry);
+      await afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].type, REMOTE_ENTRY_TYPE);
+    assert.equal(appended[0].data.compactionEntryId, "c-goal-persistence");
+    assert.equal(appended[0].data.coverageThroughEntryId, "u1");
+  });
+});
+
+test("remote coverage follows the compaction branch snapshot", async () => {
+  await withAgentDir(undefined, async () => {
+    const appended: Array<{ type: string; data: any }> = [];
+    const handlers = setup({ appendEntry: (type, data) => appended.push({ type, data }) });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+
+    const goalPersistence = {
+      type: "custom",
+      id: "g1",
+      parentId: "u1",
+      timestamp,
+      customType: "pi-goal-state",
+      data: { status: "active" },
+    };
+    const snapshot = [userEntry];
+    const liveBranch: any[] = [userEntry, goalPersistence];
+    const ctx = context(liveBranch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+      },
+      sessionManager: {
+        getLeafId: () => goalPersistence.id,
+        getBranch: () => liveBranch,
+        getEntries: () => liveBranch,
+        getSessionId: () => "session",
+      },
+    });
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = (async () => successfulRemoteResponse("snapshot")) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(snapshot), ctx), undefined);
+      await flushMicrotasks();
+      const compactionEntry = formalCompaction("c-snapshot", goalPersistence.id);
+      liveBranch.push(compactionEntry);
+      await afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+
+    assert.equal(appended.length, 1);
     assert.equal(appended[0].data.coverageThroughEntryId, "u1");
   });
 });
@@ -367,7 +461,7 @@ test("remote completion inside the grace period is attached without waiting two 
       const compactionEntry = formalCompaction("c-grace-success");
       branch.push(compactionEntry);
       let completed = false;
-      const completion = afterCompact({ reason: "manual", compactionEntry }, ctx)
+      const completion = afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx)
         .then(() => { completed = true; });
       await flushMicrotasks();
       assert.equal(completed, false);
@@ -430,7 +524,7 @@ test("grace expiry aborts and settles remote fetch without attaching an artifact
       assert.ok(transportSignal);
       const compactionEntry = formalCompaction("c-grace-timeout");
       branch.push(compactionEntry);
-      const completion = afterCompact({ reason: "manual", compactionEntry }, ctx);
+      const completion = afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
       await flushMicrotasks();
       assert.equal(timer.pendingCount, 1);
 
@@ -478,7 +572,7 @@ test("grace expiry cancels pending remote authentication before it can start fet
       assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
       const compactionEntry = formalCompaction("c-auth-timeout");
       branch.push(compactionEntry);
-      const completion = afterCompact({ reason: "manual", compactionEntry }, ctx);
+      const completion = afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
       await flushMicrotasks();
       timer.advanceBy(REMOTE_COMPLETION_GRACE_MS);
       await completion;
@@ -572,7 +666,7 @@ test("remote generation keeps its immutable replay snapshot across async auth", 
         tokensBefore: 1_000,
       };
       branch.push(compactionEntry);
-      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+      await afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
     } finally {
       globalThis.fetch = previousFetch;
     }
@@ -606,7 +700,7 @@ test("Pi compaction abort immediately cancels a pending remote authentication wa
     const compactionEntry = formalCompaction("c-aborted-remote");
     branch.push(compactionEntry);
     let completed = false;
-    const completion = afterCompact({ reason: "manual", compactionEntry }, ctx)
+    const completion = afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx)
       .then(() => { completed = true; });
     await flushMicrotasks();
     assert.equal(completed, false);
@@ -656,7 +750,7 @@ test("focused manual compaction remains local-only", async () => {
         tokensBefore: 900,
       };
       branch.push(compactionEntry);
-      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+      await afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
     } finally {
       globalThis.fetch = previousFetch;
     }
@@ -745,7 +839,7 @@ test("thinking-level changes invalidate the cached request shape", async () => {
         summary: "local", firstKeptEntryId: "u1", tokensBefore: 900,
       };
       branch.push(compactionEntry);
-      await afterCompact({ reason: "manual", compactionEntry }, ctx);
+      await afterCompact({ reason: "manual", willRetry: false, compactionEntry }, ctx);
     } finally {
       globalThis.fetch = previousFetch;
     }
