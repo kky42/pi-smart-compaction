@@ -556,38 +556,25 @@ export async function callRemoteCompaction(params: {
   signal?: AbortSignal;
   fetchFn?: typeof fetch;
 }): Promise<RemoteCompactionResult> {
-  let rejectAborted!: (error: Error) => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    rejectAborted = reject;
-  });
-  const onAbort = () => rejectAborted(
-    params.signal?.reason instanceof Error
+  if (params.signal?.aborted) {
+    throw params.signal.reason instanceof Error
       ? params.signal.reason
-      : new DOMException("The operation was aborted.", "AbortError"),
-  );
-  if (params.signal?.aborted) onAbort();
-  else params.signal?.addEventListener("abort", onAbort, { once: true });
-
-  try {
-    return await Promise.race([aborted, (async () => {
-      const response = await (params.fetchFn ?? fetch)(remoteCompactionEndpointUrl(params.model), {
-        method: "POST",
-        headers: buildRemoteCompactionHeaders(params),
-        body: JSON.stringify(buildRemoteCompactionRequestBody(params)),
-        signal: params.signal,
-      });
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`Responses compaction v2 failed (${response.status}): ${text || response.statusText}`);
-      }
-      const parsed = parseRemoteCompactionEvents(parseSseData(await response.text()));
-      return {
-        output: buildRemoteCompactionHistory(params.input, parsed.compactionItem, params.keepRecentTokens),
-      };
-    })()]);
-  } finally {
-    params.signal?.removeEventListener("abort", onAbort);
+      : new DOMException("The operation was aborted.", "AbortError");
   }
+  const response = await (params.fetchFn ?? fetch)(remoteCompactionEndpointUrl(params.model), {
+    method: "POST",
+    headers: buildRemoteCompactionHeaders(params),
+    body: JSON.stringify(buildRemoteCompactionRequestBody(params)),
+    signal: params.signal,
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new Error(`Responses compaction v2 failed (${response.status}): ${text || response.statusText}`);
+  }
+  const parsed = parseRemoteCompactionEvents(parseSseData(await response.text()));
+  return {
+    output: buildRemoteCompactionHistory(params.input, parsed.compactionItem, params.keepRecentTokens),
+  };
 }
 
 export function toRemoteCompactionData(

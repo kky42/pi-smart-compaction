@@ -160,15 +160,25 @@ test("remote history retains recent real users plus one opaque item", () => {
   assert.equal(history.filter((item) => item.type === "compaction").length, 1);
 });
 
-test("an abort signal cancels a pending remote transport", async () => {
+test("an abort signal cancels and settles a pending remote transport", async () => {
   const controller = new AbortController();
+  let transportSettled = false;
   const pending = callRemoteCompaction({
     model: model(), apiKey: "key", input: [], tools: [], parallelToolCalls: true,
     keepRecentTokens: 10, signal: controller.signal,
-    fetchFn: (() => new Promise<Response>(() => {})) as typeof fetch,
+    fetchFn: ((_input, init) => new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const rejectAborted = () => {
+        transportSettled = true;
+        reject(signal?.reason);
+      };
+      if (signal?.aborted) rejectAborted();
+      else signal?.addEventListener("abort", rejectAborted, { once: true });
+    })) as typeof fetch,
   });
   controller.abort(new Error("cancel remote compaction"));
   await assert.rejects(pending, /cancel remote compaction/);
+  assert.equal(transportSettled, true);
 });
 
 test("fetch transport parses a successful remote compaction", async () => {

@@ -44,6 +44,11 @@ import {
   type ResponsesTextConfig,
 } from "./remote-compaction.ts";
 import {
+  waitForRemoteCompletion,
+  type RemoteCompletionTimer,
+} from "./remote-completion.ts";
+import {
+  clearPendingFormal,
   clearSessionState,
   createRuntimeState,
   type RuntimeState,
@@ -108,32 +113,43 @@ async function runRemote(params: {
     const instructions = params.ctx.getSystemPrompt();
     const tools = buildToolsPayload(params.pi.getAllTools(), params.pi.getActiveTools());
     const reasoning = params.reasoning ?? thinkingLevelToReasoning(params.ctx.thinkingLevel);
-    const authPromise = params.ctx.modelRegistry.getApiKeyAndHeaders(params.model);
-    const attempt = authPromise.then(async (auth) => {
-      if (!auth.ok || params.signal?.aborted) return undefined;
-      const result = await callRemoteCompaction({
-        model: params.model,
-        apiKey: auth.apiKey,
-        headers: auth.headers,
-        sessionId,
-        input: params.input,
-        instructions,
-        tools,
-        parallelToolCalls: true,
-        reasoning,
-        text: params.text,
-        keepRecentTokens: params.keepRecentTokens,
-        signal: params.signal,
-      });
-      return toRemoteCompactionData(params.model, result);
-    }).catch(() => undefined);
-    return await Promise.race([attempt, interrupted]);
+    // ModelRegistry auth has no AbortSignal parameter. Stop waiting on abort and
+    // gate the transport below; once fetch starts, await its real abort-driven settlement.
+    const auth = await Promise.race([
+      params.ctx.modelRegistry.getApiKeyAndHeaders(params.model),
+      interrupted,
+    ]);
+    if (!auth?.ok || params.signal?.aborted) return undefined;
+    const result = await callRemoteCompaction({
+      model: params.model,
+      apiKey: auth.apiKey,
+      headers: auth.headers,
+      sessionId,
+      input: params.input,
+      instructions,
+      tools,
+      parallelToolCalls: true,
+      reasoning,
+      text: params.text,
+      keepRecentTokens: params.keepRecentTokens,
+      signal: params.signal,
+    });
+    return toRemoteCompactionData(params.model, result);
+  } catch {
+    return undefined;
   } finally {
     params.signal?.removeEventListener("abort", onInterrupted);
   }
 }
 
-export default function smartCompactionExtension(pi: ExtensionAPI) {
+export interface SmartCompactionDependencies {
+  remoteCompletionTimer?: RemoteCompletionTimer;
+}
+
+function registerSmartCompactionExtension(
+  pi: ExtensionAPI,
+  dependencies: SmartCompactionDependencies,
+): void {
   const state = createRuntimeState();
 
   pi.on("session_start", (_event, ctx) => {
@@ -143,7 +159,7 @@ export default function smartCompactionExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_before_compact", async (event, ctx) => {
-    state.pendingFormal = undefined;
+    clearPendingFormal(state);
     if (event.signal.aborted) return { cancel: true };
 
     const sourceLeafId = ctx.sessionManager.getLeafId();
@@ -164,23 +180,31 @@ export default function smartCompactionExtension(pi: ExtensionAPI) {
               model,
             );
         const requestShape = state.requestShape;
+        const controller = new AbortController();
+        const abortFromPi = () => controller.abort(event.signal.reason);
+        if (event.signal.aborted) abortFromPi();
+        else event.signal.addEventListener("abort", abortFromPi, { once: true });
+        const promise = runRemote({
+          pi,
+          ctx,
+          model,
+          input,
+          reasoning: requestShape?.reasoning,
+          text: requestShape?.text,
+          keepRecentTokens: event.preparation.settings.keepRecentTokens,
+          signal: controller.signal,
+        }).finally(() => {
+          event.signal.removeEventListener("abort", abortFromPi);
+        });
         state.pendingFormal = {
           sourceLeafId,
           reason: event.reason,
           coverageThroughEntryId: sourceLeafId,
-          promise: runRemote({
-            pi,
-            ctx,
-            model,
-            input,
-            reasoning: requestShape?.reasoning,
-            text: requestShape?.text,
-            keepRecentTokens: event.preparation.settings.keepRecentTokens,
-            signal: event.signal,
-          }),
+          controller,
+          promise,
         };
       } catch {
-        state.pendingFormal = undefined;
+        clearPendingFormal(state);
       }
     }
 
@@ -202,7 +226,7 @@ export default function smartCompactionExtension(pi: ExtensionAPI) {
       return { compaction };
     } catch (error) {
       if (isAbortFailure(error, event.signal)) {
-        state.pendingFormal = undefined;
+        clearPendingFormal(state);
         return { cancel: true };
       }
       return undefined;
@@ -212,13 +236,20 @@ export default function smartCompactionExtension(pi: ExtensionAPI) {
   pi.on("session_compact", async (event, ctx) => {
     const pending = state.pendingFormal;
     state.pendingFormal = undefined;
+    if (!pending) return;
     if (
-      !pending ||
       pending.reason !== event.reason ||
       event.compactionEntry.parentId !== pending.sourceLeafId
-    ) return;
+    ) {
+      pending.controller.abort();
+      return;
+    }
 
-    const remote = await pending.promise;
+    const remote = await waitForRemoteCompletion({
+      promise: pending.promise,
+      controller: pending.controller,
+      timer: dependencies.remoteCompletionTimer,
+    });
     if (!remote) return;
     const branch = ctx.sessionManager.getBranch();
     const latestFormal = [...branch].reverse().find((entry) => entry.type === "compaction");
@@ -252,7 +283,7 @@ export default function smartCompactionExtension(pi: ExtensionAPI) {
   });
 
   const clearForNavigation = () => {
-    state.pendingFormal = undefined;
+    clearPendingFormal(state);
     state.requestShape = undefined;
   };
   pi.on("model_select", clearForNavigation);
@@ -261,4 +292,14 @@ export default function smartCompactionExtension(pi: ExtensionAPI) {
   });
   pi.on("session_tree", clearForNavigation);
   pi.on("session_shutdown", () => clearSessionState(state));
+}
+
+export function createSmartCompactionExtension(
+  dependencies: SmartCompactionDependencies = {},
+): (pi: ExtensionAPI) => void {
+  return (pi) => registerSmartCompactionExtension(pi, dependencies);
+}
+
+export default function smartCompactionExtension(pi: ExtensionAPI): void {
+  registerSmartCompactionExtension(pi, {});
 }

@@ -8,6 +8,7 @@ export interface PendingFormalRemote {
   sourceLeafId: string;
   reason: "manual" | "threshold" | "overflow";
   coverageThroughEntryId: string;
+  controller: AbortController;
   promise: Promise<RemoteCompactionData | undefined>;
 }
 
@@ -26,7 +27,12 @@ export function createRuntimeState(): RuntimeState {
   return { configWarningShown: false };
 }
 
-export function clearSessionState(state: RuntimeState): void {
+export function clearPendingFormal(state: RuntimeState): void {
+  state.pendingFormal?.controller.abort();
   state.pendingFormal = undefined;
+}
+
+export function clearSessionState(state: RuntimeState): void {
+  clearPendingFormal(state);
   state.requestShape = undefined;
 }

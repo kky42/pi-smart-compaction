@@ -51,7 +51,7 @@ Both fields are optional:
 - Omitted fields inherit the current session target.
 - Missing or empty configuration leaves local compaction entirely to Pi.
 
-Remote attempts have no extension-defined timeout. They run alongside local compaction until they succeed, fail, or Pi cancels the compaction.
+Remote attempts start alongside local compaction. After Pi finishes the formal local compaction, an unfinished remote attempt gets at most a 2-minute completion grace period. If the grace period expires, or Pi cancels the compaction, the extension aborts remote authentication and transport, discards any artifact, and continues with the local summary.
 
 "Local" means a portable Pi summary, not necessarily an on-device model. The selected compaction model receives the context being summarized. Eligible OpenAI or Codex sessions also send that context to their current Responses endpoint to create the optional remote artifact. Eligibility uses only provider and API type; custom `baseUrl` values are not filtered.
 
@@ -71,6 +71,12 @@ The unit and smoke suite runs without provider access:
 
 ```bash
 npm test
+```
+
+Run the deterministic Pi RPC lifecycle integration with a local transport:
+
+```bash
+npm run test:integration
 ```
 
 Run the opt-in real-provider RPC matrix with existing Pi credentials:

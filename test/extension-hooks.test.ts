@@ -4,9 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Model } from "@earendil-works/pi-ai";
-import smartCompactionExtension from "../src/index.ts";
+import smartCompactionExtension, {
+  createSmartCompactionExtension,
+} from "../src/index.ts";
 import { REMOTE_ENTRY_TYPE } from "../src/checkpoint.ts";
 import type { CompactionPreparation } from "../src/local-compaction.ts";
+import {
+  REMOTE_COMPLETION_GRACE_MS,
+  type RemoteCompletionTimer,
+} from "../src/remote-completion.ts";
 
 const ordinaryModel: Model<any> = {
   id: "current",
@@ -53,9 +59,50 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function setup(options: { appendEntry?: (type: string, data: unknown) => void } = {}) {
+class FakeTimer implements RemoteCompletionTimer {
+  private now = 0;
+  private nextId = 0;
+  private readonly tasks = new Map<number, { at: number; callback: () => void }>();
+
+  setTimeout(callback: () => void, delayMs: number): number {
+    const id = ++this.nextId;
+    this.tasks.set(id, { at: this.now + delayMs, callback });
+    return id;
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.tasks.delete(handle as number);
+  }
+
+  advanceBy(delayMs: number): void {
+    const target = this.now + delayMs;
+    while (true) {
+      const next = [...this.tasks.entries()]
+        .filter(([, task]) => task.at <= target)
+        .sort((left, right) => left[1].at - right[1].at)[0];
+      if (!next) break;
+      const [id, task] = next;
+      this.tasks.delete(id);
+      this.now = task.at;
+      task.callback();
+    }
+    this.now = target;
+  }
+
+  get pendingCount(): number {
+    return this.tasks.size;
+  }
+}
+
+function setup(options: {
+  appendEntry?: (type: string, data: unknown) => void;
+  remoteCompletionTimer?: RemoteCompletionTimer;
+} = {}) {
   const handlers = new Map<string, (...args: any[]) => any>();
-  smartCompactionExtension({
+  const extension = options.remoteCompletionTimer
+    ? createSmartCompactionExtension({ remoteCompletionTimer: options.remoteCompletionTimer })
+    : smartCompactionExtension;
+  extension({
     on: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler),
     events: {
       emit: () => {},
@@ -102,6 +149,34 @@ function compactEvent(branch: any[], signal = new AbortController().signal) {
     preparation,
     signal,
   };
+}
+
+function formalCompaction(id: string, parentId = "u1") {
+  return {
+    type: "compaction",
+    id,
+    parentId,
+    timestamp,
+    summary: "local summary",
+    firstKeptEntryId: parentId,
+    tokensBefore: 900,
+  };
+}
+
+function successfulRemoteResponse(opaque = "opaque"): Response {
+  const sse = [
+    `data: {"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"${opaque}"}}`,
+    "",
+    'data: {"type":"response.completed","response":{}}',
+    "",
+  ].join("\n");
+  return new Response(sse, { status: 200 });
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
 }
 
 async function withAgentDir(config: unknown, run: () => Promise<void>): Promise<void> {
@@ -202,7 +277,7 @@ test("formal compaction skips an extension request for the exact built-in target
   });
 });
 
-test("remote work is attached only after its exact native compaction", async () => {
+test("remote work completed before local compaction is attached to its exact entry", async () => {
   await withAgentDir(undefined, async () => {
     const appended: Array<{ type: string; data: any }> = [];
     const handlers = setup({
@@ -223,6 +298,7 @@ test("remote work is attached only after its exact native compaction", async () 
     });
     const previousFetch = globalThis.fetch;
     let requestBody: any;
+    let remoteCompleted = false;
     globalThis.fetch = (async (_input, init) => {
       requestBody = JSON.parse(String(init?.body));
       const sse = [
@@ -231,10 +307,13 @@ test("remote work is attached only after its exact native compaction", async () 
         'data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}',
         "",
       ].join("\n");
+      remoteCompleted = true;
       return new Response(sse, { status: 200 });
     }) as typeof fetch;
     try {
       assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      await flushMicrotasks();
+      assert.equal(remoteCompleted, true);
       const compactionEntry = {
         type: "compaction",
         id: "c1",
@@ -255,6 +334,161 @@ test("remote work is attached only after its exact native compaction", async () 
     assert.equal(appended[0].type, REMOTE_ENTRY_TYPE);
     assert.equal(appended[0].data.compactionEntryId, "c1");
     assert.equal(appended[0].data.coverageThroughEntryId, "u1");
+  });
+});
+
+test("remote completion inside the grace period is attached without waiting two minutes", async () => {
+  await withAgentDir(undefined, async () => {
+    const timer = new FakeTimer();
+    const appended: Array<{ type: string; data: any }> = [];
+    const handlers = setup({
+      appendEntry: (type, data) => appended.push({ type, data }),
+      remoteCompletionTimer: timer,
+    });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+
+    const branch: any[] = [userEntry];
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+      },
+    });
+    const response = deferred<Response>();
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = (() => response.promise) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      await flushMicrotasks();
+      const compactionEntry = formalCompaction("c-grace-success");
+      branch.push(compactionEntry);
+      let completed = false;
+      const completion = afterCompact({ reason: "manual", compactionEntry }, ctx)
+        .then(() => { completed = true; });
+      await flushMicrotasks();
+      assert.equal(completed, false);
+      assert.equal(timer.pendingCount, 1);
+
+      timer.advanceBy(REMOTE_COMPLETION_GRACE_MS - 1);
+      await flushMicrotasks();
+      assert.equal(completed, false);
+      response.resolve(successfulRemoteResponse("within-grace"));
+      await completion;
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+
+    assert.equal(timer.pendingCount, 0);
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].data.compactionEntryId, "c-grace-success");
+  });
+});
+
+test("grace expiry aborts and settles remote fetch without attaching an artifact", async () => {
+  await withAgentDir(undefined, async () => {
+    const timer = new FakeTimer();
+    const appended: Array<{ type: string; data: unknown }> = [];
+    const handlers = setup({
+      appendEntry: (type, data) => appended.push({ type, data }),
+      remoteCompletionTimer: timer,
+    });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+
+    const branch: any[] = [userEntry];
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+      },
+    });
+    const previousFetch = globalThis.fetch;
+    let transportSignal: AbortSignal | undefined;
+    let transportSettled = false;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown) => unhandled.push(error);
+    process.on("unhandledRejection", onUnhandled);
+    globalThis.fetch = ((_input, init) => new Promise<Response>((_resolve, reject) => {
+      transportSignal = init?.signal ?? undefined;
+      const rejectAborted = () => {
+        transportSettled = true;
+        reject(transportSignal?.reason);
+      };
+      if (transportSignal?.aborted) rejectAborted();
+      else transportSignal?.addEventListener("abort", rejectAborted, { once: true });
+    })) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      await flushMicrotasks();
+      assert.ok(transportSignal);
+      const compactionEntry = formalCompaction("c-grace-timeout");
+      branch.push(compactionEntry);
+      const completion = afterCompact({ reason: "manual", compactionEntry }, ctx);
+      await flushMicrotasks();
+      assert.equal(timer.pendingCount, 1);
+
+      timer.advanceBy(REMOTE_COMPLETION_GRACE_MS);
+      await completion;
+      await flushMicrotasks();
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+      globalThis.fetch = previousFetch;
+    }
+
+    assert.equal(transportSignal.aborted, true);
+    assert.equal(transportSignal.reason?.name, "TimeoutError");
+    assert.equal(transportSettled, true);
+    assert.equal(timer.pendingCount, 0);
+    assert.deepEqual(appended, []);
+    assert.deepEqual(unhandled, []);
+  });
+});
+
+test("grace expiry cancels pending remote authentication before it can start fetch", async () => {
+  await withAgentDir(undefined, async () => {
+    const timer = new FakeTimer();
+    const auth = deferred<{ ok: true; apiKey: string }>();
+    const handlers = setup({ remoteCompletionTimer: timer });
+    const beforeCompact = handlers.get("session_before_compact");
+    const afterCompact = handlers.get("session_compact");
+    assert.ok(beforeCompact && afterCompact);
+    const branch: any[] = [userEntry];
+    const ctx = context(branch, {
+      model: openAIModel,
+      modelRegistry: {
+        find: () => openAIModel,
+        getProvider: () => undefined,
+        getApiKeyAndHeaders: () => auth.promise,
+      },
+    });
+    const previousFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return successfulRemoteResponse();
+    }) as typeof fetch;
+    try {
+      assert.equal(await beforeCompact(compactEvent(branch), ctx), undefined);
+      const compactionEntry = formalCompaction("c-auth-timeout");
+      branch.push(compactionEntry);
+      const completion = afterCompact({ reason: "manual", compactionEntry }, ctx);
+      await flushMicrotasks();
+      timer.advanceBy(REMOTE_COMPLETION_GRACE_MS);
+      await completion;
+
+      auth.resolve({ ok: true, apiKey: "key" });
+      await flushMicrotasks();
+      assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
   });
 });
 
@@ -351,9 +585,10 @@ test("remote generation keeps its immutable replay snapshot across async auth", 
   });
 });
 
-test("aborting while remote authentication is pending does not block native completion", async () => {
+test("Pi compaction abort immediately cancels a pending remote authentication wait", async () => {
   await withAgentDir(undefined, async () => {
-    const handlers = setup();
+    const timer = new FakeTimer();
+    const handlers = setup({ remoteCompletionTimer: timer });
     const beforeCompact = handlers.get("session_before_compact");
     const afterCompact = handlers.get("session_compact");
     assert.ok(beforeCompact && afterCompact);
@@ -368,31 +603,19 @@ test("aborting while remote authentication is pending does not block native comp
       },
     });
     assert.equal(await beforeCompact(compactEvent(branch, controller.signal), ctx), undefined);
-    controller.abort();
-    const compactionEntry = {
-      type: "compaction",
-      id: "c-aborted-remote",
-      parentId: "u1",
-      timestamp,
-      summary: "local summary",
-      firstKeptEntryId: "u1",
-      tokensBefore: 900,
-    };
+    const compactionEntry = formalCompaction("c-aborted-remote");
     branch.push(compactionEntry);
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        afterCompact({ reason: "manual", compactionEntry }, ctx),
-        new Promise((_, reject) => {
-          timeout = setTimeout(
-            () => reject(new Error("session_compact remained blocked by remote authentication")),
-            100,
-          );
-        }),
-      ]);
-    } finally {
-      if (timeout) clearTimeout(timeout);
-    }
+    let completed = false;
+    const completion = afterCompact({ reason: "manual", compactionEntry }, ctx)
+      .then(() => { completed = true; });
+    await flushMicrotasks();
+    assert.equal(completed, false);
+    assert.equal(timer.pendingCount, 1);
+
+    controller.abort(new Error("Pi compaction cancelled"));
+    await completion;
+    assert.equal(completed, true);
+    assert.equal(timer.pendingCount, 0);
   });
 });
 

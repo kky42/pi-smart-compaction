@@ -57,6 +57,7 @@
     "typecheck": "tsc --noEmit",
     "smoke": "node --experimental-strip-types ./scripts/smoke.mjs",
     "test:unit": "node --experimental-strip-types --test ./test/*.test.ts",
+    "test:integration": "node --experimental-strip-types ./tests/integration/remote-grace-rpc.ts",
     "test": "npm run typecheck && npm run test:unit && npm run smoke",
     "test:live": "node --experimental-strip-types ./tests/live/compaction-rpc-live.ts"
   },

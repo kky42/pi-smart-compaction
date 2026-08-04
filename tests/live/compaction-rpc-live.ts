@@ -366,6 +366,18 @@ async function runModel(model: string, compactionModel: string, root: string): P
     await client.waitForEvent((event) => event.type === "agent_settled");
     await expectLastText(client, model, "LIVE-POST-COMPACTION-OK");
 
+    const fallbackPadding = Array.from({ length: 700 }, (_, index) =>
+      `fallback-pad-${index.toString().padStart(4, "0")}`,
+    ).join(" ");
+    await client.send({
+      type: "prompt",
+      message:
+        `<fallback-padding>${fallbackPadding}</fallback-padding>\n` +
+        "Keep the payload available, but do not repeat it. Reply with exactly LIVE-FALLBACK-PADDING-OK and nothing else.",
+    });
+    await client.waitForEvent((event) => event.type === "agent_settled");
+    await expectLastText(client, model, "LIVE-FALLBACK-PADDING-OK");
+
     const afterTurns = await loadJsonl(sessionFile);
     expect(rowsOfType(afterTurns, "compaction").length === compactionsBeforePostTurns,
       `${model}: automatic compaction ran after being disabled`);
